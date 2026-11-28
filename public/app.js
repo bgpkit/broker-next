@@ -37,7 +37,9 @@ const SOURCE_LABEL = {
   catalog: 'collector catalog',
   processed: 'parsed files',
   aggregates: 'parsed files',
+  aggregatesRibs: 'parsed RIB files',
   health: 'parsed files',
+  healthRibs: 'parsed RIB files',
   series: 'parsed files',
   latest: 'latest files',
   peers: 'peer list',
@@ -45,7 +47,7 @@ const SOURCE_LABEL = {
 
 const HEALTH = {
   stopped: { label: 'stopped', rank: 0 },
-  failing: { label: 'parse failures', rank: 0.5 },
+  failing: { label: 'delivery failures', rank: 0.5 },
   nofiles: { label: 'no files', rank: 1 },
   partial: { label: 'partial', rank: 2 },
   late: { label: 'late', rank: 3 },
@@ -388,7 +390,7 @@ async function loadSource(spec) {
 //   legacy    processed files under a name the current catalog does not list (renamed collectors)
 //   stopped   the feed has files for it, but none arrived in the last 24h: it published and then
 //             went quiet, which is what a collector outage looks like from here
-//   failing   files arrived and roughly a tenth or more did not parse
+//   failing   files arrived and roughly a tenth or more failed to fetch or parse
 //   nofiles   in the catalog past the grace window with no file in the feed, ever
 //   partial   a small number of files failed to parse or are missing from the window
 //   late      newest updates or newest RIB is past 2x its own cadence plus a small allowance
@@ -489,13 +491,17 @@ function delaySecondsOf(row, atMs) {
 function buildModel() {
   const catalog = state.sources.catalog && state.sources.catalog.data;
   const health = state.sources.health && state.sources.health.data;
+  const healthRibs = state.sources.healthRibs && state.sources.healthRibs.data;
   const windowed = state.sources.aggregates && state.sources.aggregates.data;
+  const windowedRibs = state.sources.aggregatesRibs && state.sources.aggregatesRibs.data;
   const feed = state.sources.latest && state.sources.latest.data;
 
   const catalogRows = Array.isArray(catalog && catalog.data) ? catalog.data : [];
   const latestRows = Array.isArray(feed && feed.data) ? feed.data : [];
   const healthRows = Array.isArray(health && health.data) ? health.data : [];
+  const healthRibRows = Array.isArray(healthRibs && healthRibs.data) ? healthRibs.data : [];
   const windowRows = Array.isArray(windowed && windowed.data) ? windowed.data : [];
+  const windowRibRows = Array.isArray(windowedRibs && windowedRibs.data) ? windowedRibs.data : [];
   // The 24h rows are the only evidence behind every stopped/late/ok verdict. When that response
   // failed there is nothing to judge, and an empty map must not be read as "no files anywhere".
   const countsOk = Boolean(health) && !state.sources.health.error;
@@ -518,7 +524,7 @@ function buildModel() {
       agg.files += files;
       agg.failed += failed;
       agg.expected += num(row.expected_files);
-      // What was expected but never arrived (missing), and what arrived but did not parse
+      // What was expected but never arrived (missing), and what arrived but failed to fetch or parse
       // (failed). Pending is neither: the crawler has not tried that slot yet.
       agg.missing += num(row.missing_files);
       agg.pending += num(row.pending_files);
@@ -541,7 +547,9 @@ function buildModel() {
   }
 
   const healthBy = sumRows(healthRows);
+  const healthRibBy = sumRows(healthRibRows);
   const windowBy = sumRows(windowRows);
+  const windowRibBy = sumRows(windowRibRows);
 
   // One row per collector and data type in the file feed; keep the newest by window start.
   const latestBy = new Map();
@@ -633,33 +641,40 @@ function buildModel() {
     if (!tile.project) tile.project = inferProject(tile.name, latestRows);
 
     const agg = healthBy.get(tile.name);
-    if (agg) tile.everSeen = true;
-    if (agg && agg.files + agg.failed > 0) {
-      // A collector is "processed" when the file-processing index has at least one row for it in
-      // the 24h health window. It replaces the earlier per-collector collector-count call, which
-      // was only an aggregation of the same file table.
-      tile.inProcessed = true;
-    }
+    const aggRib = healthRibBy.get(tile.name);
+    if (agg || aggRib) tile.everSeen = true;
     if (agg) {
+      // The delivery counters stay updates-only: they describe the feed the KPIs and charts plot.
+      // Failures are the verdict, and a dump that never arrived is a hole in the day exactly as an
+      // updates file is, so the failure side carries both data types. A RIB-only hole used to read
+      // as "ok": on 2026-11-28, 19 collectors had one and the page showed none of them.
       tile.files24 = agg.files;
-      tile.failed24 = agg.failed;
-      tile.expected24 = agg.expected;
+      tile.failed24 = agg.failed + num(aggRib && aggRib.failed);
+      tile.expected24 = agg.expected + num(aggRib && aggRib.expected);
+      // `missing` stays updates-only: a dump the rib lane will never claim by design (an older
+      // dump a newer one replaces) keeps no ledger row and would read as a hole it is not.
       tile.missing24 = agg.missing;
+      if (agg.files + tile.failed24 > 0) {
+        tile.inProcessed = true;
+      }
+    } else if (aggRib && num(aggRib.failed) > 0) {
+      tile.failed24 = num(aggRib.failed);
     }
 
     const win = windowBy.get(tile.name);
-    if (win) {
+    const winRib = windowRibBy.get(tile.name);
+    if (win || winRib) {
       tile.everSeen = true;
-      tile.filesWin = win.files;
-      tile.expected = win.expected;
-      tile.files = win.files;
-      tile.missing = win.missing;
-      tile.failed = win.failed;
-      tile.pending = win.pending;
-      tile.elementsWin = win.elements;
-      tile.bytesWin = win.bytes;
-      tile.recordsWin = win.records;
-      tile.buckets = [...win.buckets.values()].sort((a, b) => a.t.localeCompare(b.t));
+      tile.filesWin = win ? win.files : 0;
+      tile.expected = num(win && win.expected) + num(winRib && winRib.expected);
+      tile.files = win ? win.files : 0;
+      tile.missing = num(win && win.missing);
+      tile.failed = num(win && win.failed) + num(winRib && winRib.failed);
+      tile.pending = num(win && win.pending) + num(winRib && winRib.pending);
+      tile.elementsWin = win ? win.elements : 0;
+      tile.bytesWin = win ? win.bytes : 0;
+      tile.recordsWin = win ? win.records : 0;
+      tile.buckets = win ? [...win.buckets.values()].sort((a, b) => a.t.localeCompare(b.t)) : [];
     }
 
     if (tile.newestUpdate) tile.lastBucket = tile.newestUpdate.ts_start;
@@ -875,10 +890,10 @@ const ATTENTION = ['stopped', 'failing', 'nofiles', 'late', 'partial', 'pending'
 /// themselves live in healthOf(); this text is what a reader needs to interpret them.
 const STATE_NOTE = {
   stopped: 'files arrived in the past, but none in the last 24 hours; the newest file in the feed dates the stop',
-  failing: 'at least a tenth of the files in the last 24 hours arrived and did not parse',
+  failing: 'at least a tenth of the files in the last 24 hours arrived and failed to fetch or parse',
   nofiles: 'listed in the catalog, with no file in the feed since it appeared',
   late: 'the newest file is past twice the publishing cadence, plus the usual publication lag',
-  partial: 'a file from the last 24 hours is listed but did not parse',
+  partial: 'a file from the last 24 hours is listed but failed to fetch or parse',
   pending: 'the catalog lists the collector before the archive carries its first file',
 };
 
@@ -1111,7 +1126,7 @@ function gapTokens(tile) {
 }
 
 /// Files that were expected in the loaded window and never arrived, plus files that arrived and
-/// did not parse. Rendered under the stat row rather than inside it: the three stats are volume,
+/// failed to fetch or parse. Rendered under the stat row rather than inside it: the three stats are volume,
 /// this is completeness, and mixing them made the row read as one number too many.
 function gapChip(tile) {
   const tokens = gapTokens(tile);
@@ -1859,7 +1874,7 @@ function renderAlerts() {
     if (quality.failed.length) {
       rows.push(qualityRow(
         'failed',
-        `${fmtInt(quality.failedFiles)} file${quality.failedFiles === 1 ? '' : 's'} failed to parse for ${fmtInt(quality.failed.length)} collector${quality.failed.length === 1 ? '' : 's'}:`,
+        `${fmtInt(quality.failedFiles)} file${quality.failedFiles === 1 ? '' : 's'} failed to fetch or parse for ${fmtInt(quality.failed.length)} collector${quality.failed.length === 1 ? '' : 's'}:`,
         nameList(quality.failed.map((tile) => tile.name))
       ));
     }
@@ -1972,11 +1987,11 @@ function statusNote(tile) {
 function statusNode(tile) {
   const notes = {
     ok: `${fmtInt(tile.files24)} files in the last 24h`,
-    partial: 'a file from the last 24h did not parse',
+    partial: 'a file from the last 24h failed to fetch or parse',
     late: tile.alert ? statusNote(tile) : staleReason(tile),
     pending: `in the catalog since ${tile.activated ? dateOnly(tile.activated) : 'recently'}, no archive file yet`,
     stopped: statusNote(tile),
-    failing: `${fmtInt(tile.failed24)} of the files in the last 24h did not parse`,
+    failing: `${fmtInt(tile.failed24)} of the files in the last 24h failed to fetch or parse`,
     nofiles: tile.inCatalog ? 'in the catalog, never a file in the feed' : 'no file in the feed',
     legacy: 'publishes files under a name the catalog does not list, usually a rename',
     alias: tile.alias ? `same files as ${tile.alias}, published under the pre-rename path` : 'same files as another collector',
@@ -2795,10 +2810,10 @@ function issueWhy(tile) {
     return `The newest file is older than twice this collector's publishing cadence plus the usual publication lag.`;
   }
   if (tile.health === 'failing') {
-    return `${fmtInt(tile.failed24)} of the ${fmtInt(tile.expected24)} files in the last 24 hours arrived and did not parse.`;
+    return `${fmtInt(tile.failed24)} of the ${fmtInt(tile.expected24)} files in the last 24 hours arrived and failed to fetch or parse.`;
   }
   if (tile.health === 'partial') {
-    return `${fmtInt(tile.failed24)} file${num(tile.failed24) === 1 ? '' : 's'} from the last 24 hours did not parse; the rest arrived.`;
+    return `${fmtInt(tile.failed24)} file${num(tile.failed24) === 1 ? '' : 's'} from the last 24 hours failed to fetch or parse; the rest arrived.`;
   }
   if (tile.health === 'stopped') {
     // A verdict the ledger supplied belongs to one stream, so it is explained in that stream. The
@@ -3328,6 +3343,19 @@ function windowSpecs(key) {
       path: '/v4/mrt/counts',
       params: { since: win.since, until: win.until, bucket: spec.bucket, dimension: 'collector' },
     },
+    // The failure count has to see both data types, and the counts endpoint answers one per
+    // request: `updates` is its default, so dumps need their own call.
+    {
+      key: 'aggregatesRibs',
+      path: '/v4/mrt/counts',
+      params: {
+        since: win.since,
+        until: win.until,
+        bucket: spec.bucket,
+        dimension: 'collector',
+        data_type: 'ribs',
+      },
+    },
     {
       key: 'series',
       path: '/v4/mrt/counts',
@@ -3616,12 +3644,19 @@ async function boot() {
   // once as the health baseline and once as the selected window. Skip the duplicate here and let
   // the alias below point both roles at one response.
   const windowScoped = windowSpecs(state.window).filter(
-    (entry) => !(state.window === '24h' && entry.key === 'aggregates')
+    (entry) => !(state.window === '24h' && (entry.key === 'aggregates' || entry.key === 'aggregatesRibs'))
   );
 
   const specs = [
     { key: 'catalog', path: '/v4/mrt/collectors', params: {} },
     healthSpec(),
+    // Same 24h window, dumps instead of updates: the tile's failure count covers both, and the
+    // counts endpoint takes one data type per request.
+    {
+      key: 'healthRibs',
+      path: '/v4/mrt/counts',
+      params: { ...healthSpec().params, data_type: 'ribs' },
+    },
     ...windowScoped,
     { key: 'latest', path: '/v4/mrt/collectors/latest', params: {} },
     // The alert ledger is point-in-time, like the file feed, and optional: without it the page
@@ -3648,7 +3683,7 @@ async function boot() {
     renderLagPanel();
   };
 
-  // Eight answers land at different times, and one of them (the 24-hour counts, ~0.6 MB) used to
+  // Nine answers land at different times, and one of them (the 24-hour counts, ~0.6 MB) used to
   // hold the whole page blank: every tile sat on "—" until the slowest response arrived. That is a
   // second on a healthy day and several seconds whenever one aggregate overruns its budget, which
   // is exactly what a reader reports as "the first load is very slow". The grid needs only the
@@ -3661,6 +3696,7 @@ async function boot() {
     state.sources[result.key] = result;
     // The 24h window is the health window: one response serves both roles.
     if (state.window === '24h' && result.key === 'health') state.sources.aggregates = result;
+    if (state.window === '24h' && result.key === 'healthRibs') state.sources.aggregatesRibs = result;
     settled.add(result.key);
     if (paintedKeys === 0 && settled.has('catalog') && settled.has('health')) {
       paintedKeys = settled.size;
@@ -3713,9 +3749,11 @@ async function applyWindow(key) {
   // Loaded by key rather than by position, so adding a source cannot silently leave it on the
   // previous window.
   const specs = windowSpecs(key);
-  const results = await Promise.all(specs.map((entry) => (entry.key === 'aggregates' && key === '24h'
-    ? Promise.resolve(state.sources.health)
-    : loadSource(entry))));
+  const results = await Promise.all(specs.map((entry) => {
+    if (key === '24h' && entry.key === 'aggregates') return Promise.resolve(state.sources.health);
+    if (key === '24h' && entry.key === 'aggregatesRibs') return Promise.resolve(state.sources.healthRibs);
+    return loadSource(entry);
+  }));
   for (const result of results) state.sources[result.key] = result;
   state.fetchedAt = new Date();
 
